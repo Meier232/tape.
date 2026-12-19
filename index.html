@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tape</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="tape">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+:root{--bg:#000;--fg:#e8e8e8;--dim:#777;--line:#222;--accent:#ff9f1c}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.4 ui-monospace,"SF Mono",Menlo,monospace}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{padding:20px 20px 8px;display:flex;justify-content:space-between;align-items:baseline}
+header b{letter-spacing:.2em;text-transform:lowercase}
+button{font:inherit;color:var(--fg);background:none;border:0;padding:10px;cursor:pointer}
+button:active{color:var(--accent)}
+.add{color:var(--dim)}
+#now{padding:24px 20px 8px}
+#title{font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.4em}
+#time{color:var(--dim);margin-top:4px;display:flex;justify-content:space-between}
+input[type=range]{width:100%;margin:14px 0 0;accent-color:var(--accent);height:24px}
+#ctl{display:flex;justify-content:center;gap:18px;padding:6px 0 14px;font-size:22px}
+#ctl button{min-width:64px}
+#list{flex:1;overflow-y:auto;border-top:1px solid var(--line);margin:0;padding:0;list-style:none;-webkit-overflow-scrolling:touch}
+li{display:flex;align-items:center;border-bottom:1px solid var(--line)}
+li .t{flex:1;padding:14px 20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+li.on .t{color:var(--accent)}
+li .x{color:var(--dim);padding:14px 20px}
+.empty{color:var(--dim);padding:40px 20px;text-align:center}
+</style>
+</head>
+<body>
+<header><b>tape</b><button class="add" id="add">+ add</button></header>
+<input id="file" type="file" accept="audio/*,.mp3" multiple hidden>
+<section id="now">
+  <div id="title">—</div>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <div id="time"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+</section>
+<div id="ctl">
+  <button id="prev" aria-label="previous">⏮</button>
+  <button id="play" aria-label="play">▶</button>
+  <button id="next" aria-label="next">⏭</button>
+</div>
+<ul id="list"></ul>
+<audio id="a" preload="metadata"></audio>
+<script>
+const $=id=>document.getElementById(id), a=$('a');
+let tracks=[], idx=-1, url=null, seeking=false;
+
+// --- storage (IndexedDB) ---
+const db=new Promise((res,rej)=>{
+  const r=indexedDB.open('tape',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('t',{keyPath:'id',autoIncrement:true});
+  r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
+});
+const tx=async(m,fn)=>{const d=await db;return new Promise((res,rej)=>{
+  const q=fn(d.transaction('t',m).objectStore('t'));q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})};
+const load=async()=>{tracks=(await tx('readonly',s=>s.getAll())).sort((x,y)=>x.name.localeCompare(y.name));render()};
+
+// --- ui ---
+const fmt=s=>isFinite(s)?Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'):'0:00';
+function render(){
+  const ul=$('list');ul.innerHTML='';
+  if(!tracks.length){ul.innerHTML='<li class="empty">no tracks.<br>tap + add to import mp3s.</li>';return}
+  tracks.forEach((t,i)=>{
+    const li=document.createElement('li');if(i===idx)li.className='on';
+    li.innerHTML='<span class="t"></span><button class="x" aria-label="delete">✕</button>';
+    li.querySelector('.t').textContent=t.name;
+    li.querySelector('.t').onclick=()=>play(i);
+    li.querySelector('.x').onclick=async()=>{
+      if(!confirm('Delete "'+t.name+'"?'))return;
+      const cur=idx>=0?tracks[idx].id:null;
+      await tx('readwrite',s=>s.delete(t.id));
+      await load();
+      if(cur===t.id){a.pause();a.removeAttribute('src');idx=-1;$('title').textContent='—';sync()}
+      else idx=tracks.findIndex(x=>x.id===cur);
+      render();
+    };
+    ul.appendChild(li);
+  });
+}
+function play(i){
+  if(!tracks.length)return;
+  idx=(i+tracks.length)%tracks.length;
+  const t=tracks[idx];
+  if(url)URL.revokeObjectURL(url);
+  url=URL.createObjectURL(t.blob);a.src=url;a.play().catch(()=>{});
+  $('title').textContent=t.name;render();
+  if('mediaSession' in navigator)
+    navigator.mediaSession.metadata=new MediaMetadata({title:t.name,artist:'tape'});
+}
+const sync=()=>{$('play').textContent=a.paused?'▶':'⏸'};
+const toggle=()=>{if(idx<0)return play(0);a.paused?a.play():a.pause()};
+
+// --- events ---
+$('add').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  for(const f of e.target.files)
+    await tx('readwrite',s=>s.add({name:f.name.replace(/\.[^.]+$/,''),blob:f}));
+  e.target.value='';
+  const cur=idx>=0?tracks[idx].id:null;
+  await load();if(cur!==null)idx=tracks.findIndex(x=>x.id===cur);render();
+};
+$('play').onclick=toggle;
+$('next').onclick=()=>play(idx+1);
+$('prev').onclick=()=>a.currentTime>3?(a.currentTime=0):play(idx-1);
+a.onplay=a.onpause=sync;
+a.onended=()=>play(idx+1);
+a.ontimeupdate=()=>{
+  $('cur').textContent=fmt(a.currentTime);$('dur').textContent=fmt(a.duration);
+  if(!seeking&&a.duration)$('seek').value=a.currentTime/a.duration*1000;
+};
+$('seek').oninput=()=>{seeking=true;if(a.duration)a.currentTime=$('seek').value/1000*a.duration};
+$('seek').onchange=()=>seeking=false;
+if('mediaSession' in navigator){
+  const m=navigator.mediaSession;
+  m.setActionHandler('play',()=>a.play());
+  m.setActionHandler('pause',()=>a.pause());
+  m.setActionHandler('previoustrack',()=>play(idx-1));
+  m.setActionHandler('nexttrack',()=>play(idx+1));
+  m.setActionHandler('seekto',d=>{a.currentTime=d.seekTime});
+}
+if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+load();
+</script>
+</body>
+</html>
